@@ -276,6 +276,10 @@ func (m *fileSink) Close(ctx api.StreamContext) error {
 func (m *fileSink) roll(ctx api.StreamContext, k string, v *fileWriter) error {
 	ctx.GetLogger().Infof("rolling file %s", k)
 	err := v.Close(ctx)
+
+	delete(m.fws, k)
+	v.Written = false
+
 	if err != nil {
 		return err
 	}
@@ -284,9 +288,6 @@ func (m *fileSink) roll(ctx api.StreamContext, k string, v *fileWriter) error {
 			ctx.GetLogger().Errorf("%v roll done file:%v failed, err:%v", ctx.GetRuleId(), v.File.Name(), rollErr)
 		}
 	}
-	delete(m.fws, k)
-	// The file will be created when the next item comes
-	v.Written = false
 	return nil
 }
 

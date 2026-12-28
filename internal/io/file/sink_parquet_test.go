@@ -35,7 +35,9 @@ import (
 	_ "github.com/lf-edge/ekuiper/v2/internal/converter"
 	"github.com/lf-edge/ekuiper/v2/internal/topo/topotest/mockclock"
 	"github.com/lf-edge/ekuiper/v2/internal/xsql"
+	"github.com/lf-edge/ekuiper/v2/pkg/message"
 	mockContext "github.com/lf-edge/ekuiper/v2/pkg/mock/context"
+	"github.com/lf-edge/ekuiper/v2/pkg/modules"
 )
 
 func TestParquetSinkProvision(t *testing.T) {
@@ -169,6 +171,66 @@ func TestParquetSinkRollingInterval(t *testing.T) {
 	})
 	require.Greater(t, len(files), 1)
 	require.Equal(t, []map[string]any{{"id": int64(0)}, {"id": int64(1)}, {"id": int64(2)}, {"id": int64(3)}}, readParquetFiles(t, files, ""))
+}
+
+func TestParquetSinkFinalizeFailure(t *testing.T) {
+	conf.IsTesting = true
+	ctx := mockContext.NewMockContext("rule", "parquetFinalize")
+	hook := &MockRollingHook{}
+	modules.RegisterFileRollHook("mock", func() modules.RollHook { return hook })
+	fname := "test_parquet_finalize.parquet"
+	pattern := "test_parquet_finalize-*.parquet"
+	removeFiles(t, pattern)
+	t.Cleanup(func() { removeFiles(t, pattern) })
+
+	mockclock.ResetClock(10)
+	c := mockclock.GetMockClock()
+	s := &fileSink{}
+	require.NoError(t, s.Provision(ctx, map[string]any{
+		"path": fname, "fileType": "parquet", "format": "parquet", "rollingNamePattern": "suffix",
+		"rollingCount": 1, "checkInterval": 0,
+		"rollingHook": "mock", "rollingHookProps": map[string]any{"custom": true},
+	}))
+	// The first file of the path fails to finalize.
+	fn, err := s.filePath(ctx, nil)
+	require.NoError(t, err)
+	conv, err := newStreamConverter(ctx, s.props)
+	require.NoError(t, err)
+	s.convs[fn] = &failingConverter{StreamConvertWriter: conv, failures: 1}
+	tc, ok := s.AsTupleCollector()
+	require.True(t, ok)
+	require.NoError(t, tc.Connect(ctx, func(string, string) {}))
+
+	c.Add(10 * time.Millisecond)
+	require.ErrorContains(t, tc.Collect(ctx, &xsql.Tuple{Message: map[string]any{"id": int64(1)}}), "finalize failed")
+	require.Empty(t, s.fws)
+	c.Add(10 * time.Millisecond)
+	require.NoError(t, tc.Collect(ctx, &xsql.Tuple{Message: map[string]any{"id": int64(2)}}))
+	require.NoError(t, tc.Close(ctx))
+
+	files, err := filepath.Glob(pattern)
+	require.NoError(t, err)
+	require.Len(t, files, 2)
+	sort.Strings(files)
+	// Only the second file is reported to the rolling hook.
+	second, err := filepath.Abs(files[1])
+	require.NoError(t, err)
+	require.Equal(t, []string{second}, hook.result)
+	require.Equal(t, []map[string]any{{"id": int64(2)}}, readParquetFiles(t, files[1:], ""))
+}
+
+// failingConverter fails to finalize the next failures containers.
+type failingConverter struct {
+	message.StreamConvertWriter
+	failures int
+}
+
+func (f *failingConverter) Flush(ctx api.StreamContext) ([]byte, error) {
+	if f.failures > 0 {
+		f.failures--
+		return nil, fmt.Errorf("finalize failed")
+	}
+	return f.StreamConvertWriter.Flush(ctx)
 }
 
 // collectParquet provisions the sink, runs collect and closes the sink. It
